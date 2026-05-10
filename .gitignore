@@ -1,0 +1,11 @@
+# Never commit the local service account key
+credentials.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+
+# Streamlit local config
+.streamlit/secrets.toml
