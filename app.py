@@ -61,23 +61,64 @@ st.set_page_config(
 # Constants
 # ---------------------------------------------------------------------------
 MAX_WEIGHT_LBS: float = 44_000.0
-
-# Path to a credentials file placed alongside app.py (used by the auto-load option)
 LOCAL_CREDS_PATH = pathlib.Path(__file__).parent / "credentials.json"
 SHEET_TAB_NAME: str = "ProductData"
 
-# Column names as they appear in the Google Sheet
-SHEET_COL_CASE_PACK      = "Case Pack"
-SHEET_COL_CBM            = "Master Carton CBM"
-SHEET_COL_WEIGHT_KG      = "Master Carton Gross Weight (kg)"
+# Factory Matrix sheet (Factory → Port + extra context)
+DEFAULT_MATRIX_URL: str = (
+    "https://docs.google.com/spreadsheets/d/"
+    "1IDK2ZepbTgIaUoRwpHaMdKAx2lyrO4E5fI-inGs2BvQ/edit?gid=0"
+)
+MATRIX_TAB_NAME: str = "Overseas Matrix"
 
-REQUIRED_ORDER_COLS = {"SKU", "Order Qty"}
+# Column names as they appear in the Google Sheet
+SHEET_COL_CASE_PACK = "Case Pack"
+SHEET_COL_CBM       = "Master Carton CBM"
+SHEET_COL_WEIGHT_KG = "Master Carton Gross Weight (kg)"
+
+REQUIRED_ORDER_COLS   = {"SKU", "Order Qty"}   # "Factory" is optional
 REQUIRED_PRODUCT_COLS = {"SKU", SHEET_COL_CASE_PACK, SHEET_COL_CBM, SHEET_COL_WEIGHT_KG}
 
 GSHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
     "https://www.googleapis.com/auth/drive.readonly",
 ]
+
+# ---------------------------------------------------------------------------
+# Factory → Shipping Port mapping (fallback)
+# At runtime the app loads the live mapping from the Factory Matrix Google
+# Sheet (see DEFAULT_MATRIX_URL); this dict is used only as a safety net
+# when the sheet can't be reached or a factory isn't listed there.
+# ---------------------------------------------------------------------------
+FACTORY_PORT_MAP: dict[str, str] = {
+    "Tones":                   "Tianjin Xingang",
+    "Wangbin":                 "Ningbo",
+    "Jinhuan":                 "Ningbo",
+    "Nisensi":                 "Ningbo",
+    "Yibei":                   "Ningbo",
+    "Aijin":                   "Ningbo",
+    "Zhile":                   "Ningbo",
+    "Kimtoon":                 "Ningbo",
+    "Jinlida":                 "Ningbo",
+    "XYBP":                    "Ningbo",
+    "Easha":                   "Ningbo",
+    "Longtai":                 "Ningbo",
+    "Rongli (Juxing)":         "Ningbo",
+    "Jinda":                   "Ningbo",
+    "Winway":                  "Shanghai / Ningbo",
+    "EDI":                     "Ningbo",
+    "Intco":                   "Qingdao",
+    "Rongyue":                 "Tianjin Xingang",
+    "Lambert":                 "Yantian",
+    "Golden":                  "Shenzhen",
+    "Y&J":                     "Ho Chi Minh, VN",
+    "Bac Ninh":                "HPH",
+    "Concept":                 "Nhava Sheva",
+    "Creative Home - Concept": "Nhava Sheva",
+    "Antaric - Concept":       "Nhava Sheva",
+    "Joece":                   "India",
+}
+FACTORY_NAMES = sorted(FACTORY_PORT_MAP.keys())
 
 # ---------------------------------------------------------------------------
 # Title
@@ -101,7 +142,6 @@ with st.sidebar:
     # --- Credentials source ----------------------------------------------
     st.subheader("Google Credentials")
 
-    # Auto-select local file option if credentials.json already exists
     _default_cred_idx = 0 if LOCAL_CREDS_PATH.exists() else 1
     cred_source = st.radio(
         "Credential Source",
@@ -121,12 +161,11 @@ with st.sidebar:
 
     if cred_source == "Local file (credentials.json)":
         if LOCAL_CREDS_PATH.exists():
-            st.success(f"✅ credentials.json found — ready to connect.")
+            st.success("✅ credentials.json found — ready to connect.")
         else:
             st.warning(
                 f"⚠️ No `credentials.json` found in the app folder.\n\n"
-                f"Copy your service account JSON file to:\n"
-                f"`{LOCAL_CREDS_PATH}`"
+                f"Copy your service account JSON file to:\n`{LOCAL_CREDS_PATH}`"
             )
 
     uploaded_creds_file = None
@@ -146,11 +185,56 @@ with st.sidebar:
     )
     max_cbm: float = 61.0 if "61" in volume_option else 66.0
 
+    # --- Factory consolidation behavior ----------------------------------
+    st.subheader("Factory Consolidation")
+    consolidate_below_pct: int = st.slider(
+        "Consolidate leftover when previous container is below % full",
+        min_value=0, max_value=100, value=40, step=5,
+        help=(
+            "Within a shipping port, factories are packed one-by-one (largest "
+            "first). When a factory finishes, if its last container is under "
+            "this fill level, the next factory shares it to soak up leftover "
+            "space. Otherwise that container is sealed and a fresh one opens.\n\n"
+            "• 0%   → strict per-factory (never share)\n"
+            "• 40%  → default (consolidate small leftovers only)\n"
+            "• 100% → maximum consolidation (legacy per-port behavior)"
+        ),
+    )
+    consolidate_below: float = consolidate_below_pct / 100.0
+
+    # --- Factory matrix sheet --------------------------------------------
+    st.subheader("Factory Matrix Sheet")
+    matrix_sheet_url = st.text_input(
+        "Factory Matrix URL",
+        value=DEFAULT_MATRIX_URL,
+        help=(
+            "Google Sheet with Factory → Shipping Port mapping (tab: "
+            f"'{MATRIX_TAB_NAME}'). Loaded at runtime; the hardcoded "
+            "FACTORY_PORT_MAP is used only as a fallback."
+        ),
+    )
+
     st.divider()
     st.info(
         f"**Max Volume:** {max_cbm} CBM  \n"
         f"**Max Weight:** {MAX_WEIGHT_LBS:,.0f} lbs"
     )
+
+    # --- Factory → Port reference ----------------------------------------
+    # NB: this expander shows the hardcoded fallback only. After the matrix
+    # sheet loads, the active map (sheet + fallback) is shown lower in the
+    # main panel.
+    st.divider()
+    st.subheader("🏭 Fallback Factory → Port Map")
+    with st.expander("View hardcoded fallback", expanded=False):
+        st.dataframe(
+            pd.DataFrame(
+                [(f, p) for f, p in FACTORY_PORT_MAP.items()],
+                columns=["Factory", "Shipping Port"],
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -160,7 +244,7 @@ with st.sidebar:
 def _resolve_credentials() -> str | None:
     """
     Return the service-account credentials as a JSON string, or None if
-    the user hasn't provided them yet. Shows UI warnings as needed.
+    the user hasn't provided them yet.
     """
     if cred_source == "Local file (credentials.json)":
         if not LOCAL_CREDS_PATH.exists():
@@ -185,8 +269,9 @@ def _resolve_credentials() -> str | None:
 @st.cache_data(ttl=300, show_spinner="Fetching product master data from Google Sheets…")
 def load_product_data(sheet_url: str, creds_json: str) -> pd.DataFrame:
     """
-    Authenticate with the service account and pull the productData worksheet.
-    Result is cached for 5 minutes (ttl=300) to avoid hammering the Sheets API.
+    Authenticate with the service account and pull the ProductData worksheet.
+    Uses get_all_values() to avoid crashing on duplicate column headers.
+    Result is cached for 5 minutes.
     """
     creds_dict = json.loads(creds_json)
     creds = Credentials.from_service_account_info(creds_dict, scopes=GSHEETS_SCOPES)
@@ -196,17 +281,13 @@ def load_product_data(sheet_url: str, creds_json: str) -> pd.DataFrame:
     try:
         worksheet = spreadsheet.worksheet(SHEET_TAB_NAME)
     except gspread.WorksheetNotFound:
-        # Graceful fallback: use first tab and warn later
         worksheet = spreadsheet.get_worksheet(0)
 
-    # Use get_all_values() instead of get_all_records() so that sheets with
-    # duplicate column headers (e.g. two "Sell unit weight (kg)" columns) do
-    # not raise a GSpreadException.
     all_values = worksheet.get_all_values()
     if not all_values:
         return pd.DataFrame()
 
-    # First row = headers; de-duplicate by appending _1, _2 … where needed
+    # De-duplicate column headers by appending _1, _2 … where needed
     raw_headers = [c.strip() for c in all_values[0]]
     seen: dict = {}
     headers: list = []
@@ -218,8 +299,60 @@ def load_product_data(sheet_url: str, creds_json: str) -> pd.DataFrame:
             seen[h] = 0
             headers.append(h)
 
-    df = pd.DataFrame(all_values[1:], columns=headers)
-    return df
+    return pd.DataFrame(all_values[1:], columns=headers)
+
+
+@st.cache_data(ttl=300, show_spinner="Loading factory → port matrix…")
+def load_factory_matrix(matrix_url: str, creds_json: str) -> pd.DataFrame:
+    """
+    Load the Factory Matrix sheet (Factory, Country, Shipping Port, Region/City).
+    Filters out blank rows and rows tagged "no business". Cached 5 min.
+    """
+    creds_dict = json.loads(creds_json)
+    creds = Credentials.from_service_account_info(creds_dict, scopes=GSHEETS_SCOPES)
+    client = gspread.authorize(creds)
+    spreadsheet = client.open_by_url(matrix_url)
+    try:
+        ws = spreadsheet.worksheet(MATRIX_TAB_NAME)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.get_worksheet(0)
+
+    rows = ws.get_all_values()
+    if not rows:
+        return pd.DataFrame()
+
+    headers = [h.strip() for h in rows[0]]
+    df = pd.DataFrame(rows[1:], columns=headers)
+
+    wanted = ["Factory", "Country", "Shipping Port", "Region/City"]
+    keep = [c for c in wanted if c in df.columns]
+    df = df[keep].copy()
+
+    for c in keep:
+        df[c] = df[c].astype(str).str.strip()
+
+    df = df[df["Factory"] != ""]
+    df = df[~df["Factory"].str.lower().isin({"nan", "none"})]
+    # Filter rows explicitly marked as inactive
+    df = df[~df["Factory"].str.contains("no business", case=False, na=False)]
+
+    return df.reset_index(drop=True)
+
+
+def build_factory_port_map(
+    matrix_df: pd.DataFrame,
+    fallback: dict[str, str],
+) -> dict[str, str]:
+    """Overlay the sheet mapping on top of the hardcoded fallback dict."""
+    merged_map = dict(fallback)
+    if matrix_df.empty or "Shipping Port" not in matrix_df.columns:
+        return merged_map
+    for _, row in matrix_df.iterrows():
+        factory = row["Factory"]
+        port    = row.get("Shipping Port", "")
+        if factory and port and port.lower() not in {"nan", ""}:
+            merged_map[factory] = port
+    return merged_map
 
 
 def load_order_file(file) -> pd.DataFrame:
@@ -232,108 +365,182 @@ def load_order_file(file) -> pd.DataFrame:
     return df
 
 
-def run_bin_packing(
-    merged: pd.DataFrame,
+def _pack_factory_cartons(
+    factory_rows: pd.DataFrame,
     max_cbm: float,
     max_weight: float,
-) -> pd.DataFrame:
+    container_num: int,
+    current_cbm: float,
+    current_weight: float,
+) -> tuple[list[dict], int, float, float]:
     """
-    Sequential First-Fit bin-packing algorithm.
+    First-Fit pack of one factory's cartons starting from a given container
+    state (number + already-used CBM/weight). When a carton overflows, the
+    current container is sealed and a new one is opened.
 
-    Iterates carton-by-carton through every SKU in `merged`.  Before placing
-    each carton into the current container it checks:
-        current_cbm  + carton_cbm    > max_cbm    →  overflow on volume
-        current_wt   + carton_weight > max_weight  →  overflow on weight
-
-    If either limit would be exceeded the current container is sealed and a
-    new one is opened.  Multiple cartons of the same SKU that land in the same
-    container are accumulated into a single manifest row.
-
-    Returns
-    -------
-    pd.DataFrame with columns:
-        Container Number, SKU, Carton Qty Loaded, Units Loaded,
-        CBM Contribution, Weight Contribution (lbs)
+    Returns: (manifest_rows, final_container_num, final_cbm, final_weight)
     """
-    container_num: int = 1
-    current_cbm: float = 0.0
-    current_weight: float = 0.0
-
-    # Accumulate in-progress cartons: (container_num, sku) → slot dict
     active_slots: dict = {}
-    # Completed manifest rows (flushed when a container is sealed)
-    manifest: list = []
+    manifest: list[dict] = []
 
-    def _flush_slots() -> None:
-        """Move all active_slots into the manifest list and clear them."""
+    def _flush() -> None:
         for slot in active_slots.values():
             manifest.append(slot.copy())
         active_slots.clear()
 
-    for _, row in merged.iterrows():
-        sku = str(row["SKU"])
-        total_cartons = int(row["Carton Count"])
-        cbm_per_carton = float(row["Carton CBM"])
-        wt_per_carton = float(row["Carton Weight (lbs)"])
+    for _, row in factory_rows.iterrows():
+        sku              = str(row["SKU"])
+        factory          = str(row["Factory"])
+        total_cartons    = int(row["Carton Count"])
+        cbm_per_carton   = float(row["Carton CBM"])
+        wt_per_carton    = float(row["Carton Weight (lbs)"])
         units_per_carton = int(row["Units per Carton"])
 
         for _ in range(total_cartons):
-            # --- Check if this carton fits; if not, seal and open new ---
-            volume_overflow = current_cbm + cbm_per_carton > max_cbm
-            weight_overflow = current_weight + wt_per_carton > max_weight
-
-            if volume_overflow or weight_overflow:
-                _flush_slots()
-                container_num += 1
-                current_cbm = 0.0
+            if (current_cbm + cbm_per_carton > max_cbm or
+                current_weight + wt_per_carton > max_weight):
+                _flush()
+                container_num  += 1
+                current_cbm    = 0.0
                 current_weight = 0.0
 
-            # --- Place carton in current container ----------------------
-            key = (container_num, sku)
+            key = (container_num, factory, sku)
             if key not in active_slots:
                 active_slots[key] = {
-                    "Container Number": container_num,
-                    "SKU": sku,
-                    "Carton Qty Loaded": 0,
-                    "Units Loaded": 0,
-                    "CBM Contribution": 0.0,
+                    "Container Number":          container_num,
+                    "Factory":                   factory,
+                    "SKU":                       sku,
+                    "Carton Qty Loaded":         0,
+                    "Units Loaded":              0,
+                    "CBM Contribution":          0.0,
                     "Weight Contribution (lbs)": 0.0,
                 }
 
             slot = active_slots[key]
-            slot["Carton Qty Loaded"] += 1
-            slot["Units Loaded"] += units_per_carton
-            slot["CBM Contribution"] += cbm_per_carton
+            slot["Carton Qty Loaded"]         += 1
+            slot["Units Loaded"]              += units_per_carton
+            slot["CBM Contribution"]          += cbm_per_carton
             slot["Weight Contribution (lbs)"] += wt_per_carton
 
-            current_cbm += cbm_per_carton
+            current_cbm    += cbm_per_carton
             current_weight += wt_per_carton
 
-    # Flush the final container
-    _flush_slots()
+    _flush()
+    return manifest, container_num, current_cbm, current_weight
 
-    df = pd.DataFrame(manifest)
-    if not df.empty:
-        df["CBM Contribution"] = df["CBM Contribution"].round(4)
-        df["Weight Contribution (lbs)"] = df["Weight Contribution (lbs)"].round(2)
-        df = df.sort_values(["Container Number", "SKU"]).reset_index(drop=True)
-    return df
+
+def run_grouped_bin_packing(
+    merged: pd.DataFrame,
+    max_cbm: float,
+    max_weight: float,
+    consolidate_below: float = 0.40,
+) -> pd.DataFrame:
+    """
+    Hybrid (Factory + Shipping Port) bin-packing.
+
+    Outer grouping is by Shipping Port (sequential global container numbering).
+    Within a port, factories are packed one at a time, ordered by total CBM
+    descending (largest factory first → better fill).
+
+    Between factories at the same port, the *previous* factory's last
+    container is either:
+      • SHARED with the next factory if its utilization < consolidate_below
+      • SEALED (next factory opens a fresh container) otherwise
+
+    consolidate_below = 0.0 → strict per-factory containers (never share)
+    consolidate_below = 1.0 → maximum consolidation (legacy per-port behaviour)
+    """
+    if "Shipping Port" not in merged.columns or merged["Shipping Port"].isna().all():
+        merged = merged.assign(**{"Shipping Port": "Unknown"})
+
+    all_rows: list[dict] = []
+    next_container = 1
+
+    for port in sorted(merged["Shipping Port"].dropna().unique()):
+        port_rows = merged[merged["Shipping Port"] == port].copy()
+        if port_rows.empty:
+            continue
+
+        # Order factories by total CBM desc → biggest first reduces fragmentation
+        port_rows["_carton_vol"] = port_rows["Carton Count"] * port_rows["Carton CBM"]
+        factory_order = (
+            port_rows.groupby("Factory")["_carton_vol"].sum()
+            .sort_values(ascending=False).index.tolist()
+        )
+        port_rows = port_rows.drop(columns="_carton_vol")
+
+        cnum    = next_container
+        cur_cbm = 0.0
+        cur_wt  = 0.0
+        first_factory_in_port = True
+
+        for factory in factory_order:
+            f_rows = port_rows[port_rows["Factory"] == factory]
+            if f_rows.empty:
+                continue
+
+            if not first_factory_in_port:
+                # Decide: share previous container with this factory, or seal it
+                util = cur_cbm / max_cbm if max_cbm > 0 else 0.0
+                if util >= consolidate_below:
+                    # Previous container too full to bother sharing → seal
+                    cnum   += 1
+                    cur_cbm = 0.0
+                    cur_wt  = 0.0
+                # else: keep state — next factory continues filling leftovers
+
+            rows, cnum, cur_cbm, cur_wt = _pack_factory_cartons(
+                f_rows, max_cbm, max_weight, cnum, cur_cbm, cur_wt,
+            )
+            for r in rows:
+                r["Shipping Port"] = port
+            all_rows.extend(rows)
+            first_factory_in_port = False
+
+        next_container = cnum + 1
+
+    if not all_rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(all_rows)
+    df["CBM Contribution"]          = df["CBM Contribution"].round(4)
+    df["Weight Contribution (lbs)"] = df["Weight Contribution (lbs)"].round(2)
+    df = df.sort_values(["Container Number", "Factory", "SKU"]).reset_index(drop=True)
+
+    cols = df.columns.tolist()
+    cols.insert(1, cols.pop(cols.index("Shipping Port")))
+    return df[cols]
 
 
 def build_container_summary(manifest_df: pd.DataFrame) -> pd.DataFrame:
-    """Roll up per-container totals from the detailed manifest."""
+    """Roll up per-container totals. Includes Shipping Port and Factories columns."""
+    container_ports = (
+        manifest_df.groupby("Container Number")["Shipping Port"]
+        .first()
+        .reset_index()
+    )
+    container_factories = (
+        manifest_df.groupby("Container Number")["Factory"]
+        .apply(lambda s: ", ".join(sorted(s[s.notna() & (s != "")].unique())))
+        .reset_index()
+        .rename(columns={"Factory": "Factories"})
+    )
+
     summary = (
         manifest_df.groupby("Container Number", as_index=False)
         .agg(
             **{
-                "Total Cartons": ("Carton Qty Loaded", "sum"),
-                "Total Units": ("Units Loaded", "sum"),
-                "Total CBM": ("CBM Contribution", "sum"),
+                "Total Cartons":      ("Carton Qty Loaded", "sum"),
+                "Total Units":        ("Units Loaded", "sum"),
+                "Total CBM":          ("CBM Contribution", "sum"),
                 "Total Weight (lbs)": ("Weight Contribution (lbs)", "sum"),
             }
         )
     )
-    summary["Total CBM"] = summary["Total CBM"].round(4)
+
+    summary = summary.merge(container_ports,    on="Container Number")
+    summary = summary.merge(container_factories, on="Container Number")
+    summary["Total CBM"]          = summary["Total CBM"].round(4)
     summary["Total Weight (lbs)"] = summary["Total Weight (lbs)"].round(2)
     summary["Volume Utilization"] = (
         (summary["Total CBM"] / max_cbm * 100).round(1).astype(str) + "%"
@@ -341,6 +548,13 @@ def build_container_summary(manifest_df: pd.DataFrame) -> pd.DataFrame:
     summary["Weight Utilization"] = (
         (summary["Total Weight (lbs)"] / MAX_WEIGHT_LBS * 100).round(1).astype(str) + "%"
     )
+
+    ordered_cols = [
+        "Container Number", "Shipping Port", "Factories",
+        "Total Cartons", "Total Units", "Total CBM",
+        "Total Weight (lbs)", "Volume Utilization", "Weight Utilization",
+    ]
+    summary = summary[[c for c in ordered_cols if c in summary.columns]]
     summary.rename(columns={"Container Number": "Container #"}, inplace=True)
     return summary
 
@@ -348,26 +562,23 @@ def build_container_summary(manifest_df: pd.DataFrame) -> pd.DataFrame:
 def build_export_df(manifest_df: pd.DataFrame) -> pd.DataFrame:
     """
     Build an export-friendly DataFrame that interleaves a TOTAL row after
-    each container's SKU lines.
+    each container's SKU lines. Includes Shipping Port and Factory columns.
     """
     chunks: list = []
     for cnum in sorted(manifest_df["Container Number"].unique()):
         rows = manifest_df[manifest_df["Container Number"] == cnum].copy()
+        port = rows["Shipping Port"].iloc[0] if "Shipping Port" in rows.columns else ""
         chunks.append(rows)
-        totals = pd.DataFrame(
-            [
-                {
-                    "Container Number": cnum,
-                    "SKU": "─── CONTAINER TOTAL ───",
-                    "Carton Qty Loaded": rows["Carton Qty Loaded"].sum(),
-                    "Units Loaded": rows["Units Loaded"].sum(),
-                    "CBM Contribution": round(rows["CBM Contribution"].sum(), 4),
-                    "Weight Contribution (lbs)": round(
-                        rows["Weight Contribution (lbs)"].sum(), 2
-                    ),
-                }
-            ]
-        )
+        totals = pd.DataFrame([{
+            "Container Number":          cnum,
+            "Shipping Port":             port,
+            "Factory":                   "─── CONTAINER TOTAL ───",
+            "SKU":                       "",
+            "Carton Qty Loaded":         rows["Carton Qty Loaded"].sum(),
+            "Units Loaded":              rows["Units Loaded"].sum(),
+            "CBM Contribution":          round(rows["CBM Contribution"].sum(), 4),
+            "Weight Contribution (lbs)": round(rows["Weight Contribution (lbs)"].sum(), 2),
+        }])
         chunks.append(totals)
     return pd.concat(chunks, ignore_index=True)
 
@@ -380,10 +591,12 @@ st.header("📂 Step 1 — Upload Your Order File")
 order_file = st.file_uploader(
     "Upload Order CSV or Excel (.xlsx)",
     type=["csv", "xlsx"],
-    help="File must contain exactly two columns: 'SKU' and 'Order Qty'.",
+    help=(
+        "Required columns: 'SKU', 'Order Qty'.  "
+        "Optional: 'Factory' — if absent, you will be asked to select it below."
+    ),
 )
 
-# Show expected format when no file is uploaded yet
 if order_file is None:
     st.info("👈 Configure credentials in the sidebar, then upload your order file above to begin.")
     with st.expander("📋 Expected File Formats — click to preview"):
@@ -391,22 +604,23 @@ if order_file is None:
         with c1:
             st.subheader("Order File")
             st.dataframe(
-                pd.DataFrame(
-                    {"SKU": ["SKU-001", "SKU-002", "SKU-003"], "Order Qty": [500, 1200, 300]}
-                ),
+                pd.DataFrame({
+                    "SKU":       ["SKU-001", "SKU-002", "SKU-003"],
+                    "Order Qty": [500, 1200, 300],
+                    "Factory":   ["Wangbin", "Kimtoon", "Wangbin"],
+                }),
                 hide_index=True,
             )
+            st.caption("'Factory' column is optional — you can assign it below if missing.")
         with c2:
             st.subheader("ProductData Sheet (Google Sheets)")
             st.dataframe(
-                pd.DataFrame(
-                    {
-                        "SKU": ["SKU-001", "SKU-002", "SKU-003"],
-                        "Case Pack": [12, 6, 24],
-                        "Master Carton CBM": [0.08, 0.12, 0.05],
-                        "Master Carton Gross Weight (kg)": [11.3, 18.1, 8.4],
-                    }
-                ),
+                pd.DataFrame({
+                    "SKU":                             ["SKU-001", "SKU-002", "SKU-003"],
+                    "Case Pack":                       [12, 6, 24],
+                    "Master Carton CBM":               [0.08, 0.12, 0.05],
+                    "Master Carton Gross Weight (kg)": [11.3, 18.1, 8.4],
+                }),
                 hide_index=True,
             )
     st.stop()
@@ -430,10 +644,29 @@ except Exception as exc:
 
 st.success(f"✅ Loaded **{len(product_df):,}** SKU records from *{SHEET_TAB_NAME}* sheet.")
 
+# 2b. Load Factory Matrix (Factory → Port + Country + Region) -----------
+matrix_df: pd.DataFrame = pd.DataFrame()
+try:
+    matrix_df = load_factory_matrix(matrix_sheet_url, creds_json)
+except Exception as exc:
+    st.warning(
+        f"⚠️ Could not load Factory Matrix sheet — falling back to hardcoded map. "
+        f"Error: {exc}"
+    )
+
+active_factory_port_map = build_factory_port_map(matrix_df, FACTORY_PORT_MAP)
+active_factory_names = sorted(active_factory_port_map.keys())
+
+if not matrix_df.empty:
+    st.success(
+        f"✅ Loaded **{len(matrix_df)}** factory records from *{MATRIX_TAB_NAME}* "
+        f"(active map: {len(active_factory_port_map)} factories)."
+    )
+
 # 3. Load & validate order file ------------------------------------------
 order_df = load_order_file(order_file)
 
-missing_order_cols = REQUIRED_ORDER_COLS - set(order_df.columns)
+missing_order_cols   = REQUIRED_ORDER_COLS   - set(order_df.columns)
 missing_product_cols = REQUIRED_PRODUCT_COLS - set(product_df.columns)
 
 if missing_order_cols:
@@ -443,9 +676,39 @@ if missing_product_cols:
     st.error(f"❌ ProductData sheet is missing required columns: **{missing_product_cols}**")
     st.stop()
 
+# 3b. Handle Factory column ---------------------------------------------
+# If the order file has a Factory column → use it.
+# Otherwise ask the user to pick a factory for the whole batch.
+has_factory_col = "Factory" in order_df.columns
+
+if not has_factory_col:
+    st.info(
+        "ℹ️ Your order file does not include a **Factory** column.  "
+        "Select the factory for this order below — all SKUs will be assigned to it."
+    )
+    selected_factory = st.selectbox(
+        "Select Factory for this order",
+        options=active_factory_names,
+        help=(
+            "All SKUs in this upload will be assigned to the selected factory "
+            "and routed through its shipping port."
+        ),
+    )
+    if selected_factory:
+        order_df["Factory"] = selected_factory
+        port_for_selected = active_factory_port_map.get(selected_factory, "Unknown")
+        st.success(
+            f"✅ All SKUs assigned to **{selected_factory}** "
+            f"→ Shipping Port: **{port_for_selected}**"
+        )
+    else:
+        st.warning("Please select a factory to continue.")
+        st.stop()
+
 # 4. Merge order with product master -------------------------------------
+merge_cols = ["SKU", "Order Qty", "Factory"]
 merged = pd.merge(
-    order_df[["SKU", "Order Qty"]],
+    order_df[[c for c in merge_cols if c in order_df.columns]],
     product_df[list(REQUIRED_PRODUCT_COLS)],
     on="SKU",
     how="left",
@@ -469,17 +732,35 @@ for col in ["Order Qty", SHEET_COL_CASE_PACK]:
 for col in [SHEET_COL_CBM, SHEET_COL_WEIGHT_KG]:
     merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
 
-# Convert kg → lbs (sheet stores weight in kg)
+# Convert kg → lbs
 KG_TO_LBS = 2.20462
 merged["Carton Weight (lbs)"] = (merged[SHEET_COL_WEIGHT_KG] * KG_TO_LBS).round(2)
 
-# Normalise column names so the rest of the pipeline stays unchanged
+# Normalise column names
 merged = merged.rename(columns={
     SHEET_COL_CASE_PACK: "Units per Carton",
     SHEET_COL_CBM:       "Carton CBM",
 })
 
-# 6. Carton count (ceiling division) ------------------------------------
+# 6. Map Factory → Shipping Port (active map = sheet ⊕ fallback) --------
+unmapped = [f for f in merged["Factory"].unique() if f not in active_factory_port_map]
+if unmapped:
+    st.warning(
+        f"⚠️ These factories are not in the port mapping and will be grouped "
+        f"under **'Unknown'**: {', '.join(f'`{f}`' for f in unmapped)}"
+    )
+merged["Shipping Port"] = merged["Factory"].map(active_factory_port_map).fillna("Unknown")
+
+# Enrich with Country / Region from the matrix sheet (display only)
+if not matrix_df.empty:
+    enrich_cols = [c for c in ["Factory", "Country", "Region/City"] if c in matrix_df.columns]
+    if len(enrich_cols) > 1:
+        merged = merged.merge(
+            matrix_df[enrich_cols].drop_duplicates("Factory"),
+            on="Factory", how="left",
+        )
+
+# 7. Carton count (ceiling division) ------------------------------------
 merged["Carton Count"] = merged.apply(
     lambda r: math.ceil(r["Order Qty"] / r["Units per Carton"])
     if r["Units per Carton"] > 0
@@ -491,12 +772,17 @@ with st.expander("🔍 Merged Order Data (with carton counts) — click to expan
     st.dataframe(merged.reset_index(drop=True), use_container_width=True, hide_index=True)
 
 # =============================================================================
-# MAIN — Bin Packing & Results
+# MAIN — Grouped Bin Packing & Results
 # =============================================================================
 st.header("📦 Step 2 — Load Plan")
 
-with st.spinner("Running bin-packing algorithm…"):
-    manifest_df = run_bin_packing(merged, max_cbm=max_cbm, max_weight=MAX_WEIGHT_LBS)
+with st.spinner("Running hybrid Factory + Port bin-packing…"):
+    manifest_df = run_grouped_bin_packing(
+        merged,
+        max_cbm=max_cbm,
+        max_weight=MAX_WEIGHT_LBS,
+        consolidate_below=consolidate_below,
+    )
 
 if manifest_df.empty:
     st.warning("Manifest is empty — check that order quantities and product dimensions are non-zero.")
@@ -506,17 +792,20 @@ summary_df = build_container_summary(manifest_df)
 
 # --- Top-level KPI metrics -------------------------------------------
 total_containers = manifest_df["Container Number"].nunique()
-grand_cbm = manifest_df["CBM Contribution"].sum()
-grand_weight = manifest_df["Weight Contribution (lbs)"].sum()
-total_cartons = int(manifest_df["Carton Qty Loaded"].sum())
-total_units = int(manifest_df["Units Loaded"].sum())
+shipment_groups  = manifest_df["Shipping Port"].nunique()
+grand_cbm        = manifest_df["CBM Contribution"].sum()
+grand_weight     = manifest_df["Weight Contribution (lbs)"].sum()
+total_cartons    = int(manifest_df["Carton Qty Loaded"].sum())
+total_units      = int(manifest_df["Units Loaded"].sum())
 
-k1, k2, k3, k4, k5 = st.columns(5)
+k1, k2, k3, k4, k5, k6 = st.columns(6)
 k1.metric("🚢 Containers Required", f"{total_containers}")
-k2.metric("📦 Total Cartons", f"{total_cartons:,}")
-k3.metric("🔢 Total Units", f"{total_units:,}")
-k4.metric("📐 Grand Total Volume", f"{grand_cbm:,.3f} CBM")
-k5.metric("⚖️ Grand Total Weight", f"{grand_weight:,.0f} lbs")
+k2.metric("🗺️ Shipment Groups",     f"{shipment_groups}",
+          help="Number of distinct shipping ports in this plan")
+k3.metric("📦 Total Cartons",       f"{total_cartons:,}")
+k4.metric("🔢 Total Units",         f"{total_units:,}")
+k5.metric("📐 Grand Total Volume",  f"{grand_cbm:,.3f} CBM")
+k6.metric("⚖️ Grand Total Weight",  f"{grand_weight:,.0f} lbs")
 
 st.divider()
 
@@ -526,11 +815,13 @@ st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
 st.divider()
 
-# --- Detailed manifest grouped by container --------------------------
+# --- Detailed manifest grouped by Port → Container -------------------
 st.subheader("Detailed Load Manifest")
 
 DETAIL_COLS = [
     "Container Number",
+    "Shipping Port",
+    "Factory",
     "SKU",
     "Carton Qty Loaded",
     "Units Loaded",
@@ -538,42 +829,54 @@ DETAIL_COLS = [
     "Weight Contribution (lbs)",
 ]
 
-for cnum in sorted(manifest_df["Container Number"].unique()):
-    rows = manifest_df[manifest_df["Container Number"] == cnum]
-    c_cbm = rows["CBM Contribution"].sum()
-    c_wt = rows["Weight Contribution (lbs)"].sum()
-    cbm_pct = c_cbm / max_cbm * 100
-    wt_pct = c_wt / MAX_WEIGHT_LBS * 100
+for port in sorted(manifest_df["Shipping Port"].unique()):
+    port_data        = manifest_df[manifest_df["Shipping Port"] == port]
+    port_containers  = sorted(port_data["Container Number"].unique())
+    port_factories   = ", ".join(sorted(port_data["Factory"].dropna().unique()))
+    port_total_cbm   = port_data["CBM Contribution"].sum()
 
-    label = (
-        f"📦 Container {cnum}  │  "
-        f"{c_cbm:.3f} CBM ({cbm_pct:.1f}% full)  │  "
-        f"{c_wt:,.0f} lbs ({wt_pct:.1f}% of max)"
+    st.markdown(
+        f"### 🚢 Port: **{port}** &nbsp;&nbsp;│&nbsp;&nbsp;"
+        f" {len(port_containers)} container(s) &nbsp;│&nbsp;"
+        f" Factories: {port_factories}"
     )
 
-    with st.expander(label, expanded=(cnum <= 2)):
-        col_cbm, col_wt = st.columns(2)
-        col_cbm.progress(
-            min(cbm_pct / 100, 1.0),
-            text=f"Volume: {c_cbm:.3f} / {max_cbm} CBM",
+    for cnum in port_containers:
+        rows   = manifest_df[manifest_df["Container Number"] == cnum]
+        c_cbm  = rows["CBM Contribution"].sum()
+        c_wt   = rows["Weight Contribution (lbs)"].sum()
+        cbm_pct = c_cbm  / max_cbm        * 100
+        wt_pct  = c_wt   / MAX_WEIGHT_LBS * 100
+
+        label = (
+            f"📦 Container {cnum}  │  "
+            f"{c_cbm:.3f} CBM ({cbm_pct:.1f}% full)  │  "
+            f"{c_wt:,.0f} lbs ({wt_pct:.1f}% of max)"
         )
-        col_wt.progress(
-            min(wt_pct / 100, 1.0),
-            text=f"Weight: {c_wt:,.0f} / {MAX_WEIGHT_LBS:,.0f} lbs",
-        )
-        st.dataframe(
-            rows[DETAIL_COLS].reset_index(drop=True),
-            use_container_width=True,
-            hide_index=True,
-        )
+
+        with st.expander(label, expanded=(cnum <= 2)):
+            col_cbm, col_wt = st.columns(2)
+            col_cbm.progress(
+                min(cbm_pct / 100, 1.0),
+                text=f"Volume: {c_cbm:.3f} / {max_cbm} CBM",
+            )
+            col_wt.progress(
+                min(wt_pct / 100, 1.0),
+                text=f"Weight: {c_wt:,.0f} / {MAX_WEIGHT_LBS:,.0f} lbs",
+            )
+            st.dataframe(
+                rows[[c for c in DETAIL_COLS if c in rows.columns]].reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 st.divider()
 
 # --- Download -------------------------------------------------------
 st.subheader("⬇️ Download Load Plan")
 
-export_df = build_export_df(manifest_df)
-csv_bytes = export_df.to_csv(index=False).encode("utf-8")
+export_df  = build_export_df(manifest_df)
+csv_bytes  = export_df.to_csv(index=False).encode("utf-8")
 
 st.download_button(
     label="📥 Download Load Plan as CSV",
