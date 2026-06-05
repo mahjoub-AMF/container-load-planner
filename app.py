@@ -409,6 +409,21 @@ with st.sidebar:
     )
     consolidate_below: float = consolidate_below_pct / 100.0
 
+    merge_under_pct: int = st.slider(
+        "Merge containers under % full",
+        min_value=0, max_value=100, value=30, step=5,
+        help=(
+            "Post-process: after initial packing, any container below this "
+            "fill level has its cartons redistributed into other containers "
+            "at the same port (if room exists). Eliminates wasteful near-empty "
+            "containers like a small factory ending up alone in its own slot.\n\n"
+            "• 0%   → no post-merge (legacy behavior)\n"
+            "• 30%  → default (clean up clearly wasteful containers)\n"
+            "• 50%+ → aggressive merging, more factory mixing"
+        ),
+    )
+    merge_under: float = merge_under_pct / 100.0
+
     # --- Factory matrix sheet --------------------------------------------
     st.subheader("Factory Matrix Sheet")
     matrix_sheet_url = st.text_input(
@@ -572,68 +587,202 @@ def load_order_file(file) -> pd.DataFrame:
     return df
 
 
-def _pack_factory_cartons(
-    factory_rows: pd.DataFrame,
+# =============================================================================
+# Bin-packing engine
+#
+# Optimisations in play:
+#   1. FFD (First-Fit Decreasing) — within each factory, cartons are sorted by
+#      CBM descending before placement.
+#   2. Best-Fit across all open containers at the port — each carton checks
+#      every open container and goes into the one with the tightest fit,
+#      preferring same-factory containers first. Eliminates the "stranded
+#      leftover" problem of pure sequential First-Fit.
+#   3. Undersized-container merge pass — after initial packing, any container
+#      below `merge_under` utilisation has its cartons redistributed into
+#      other containers at the same port (best-fit). Fixes cases like a
+#      small factory ending up with its own near-empty container.
+# =============================================================================
+
+
+def _expand_to_unit_cartons(rows: pd.DataFrame) -> list[dict]:
+    """Expand row-level data into a list of individual cartons (FFD-sorted)."""
+    cartons: list[dict] = []
+    for _, row in rows.iterrows():
+        for _ in range(int(row["Carton Count"])):
+            cartons.append({
+                "factory": str(row["Factory"]),
+                "sku":     str(row["SKU"]),
+                "cbm":     float(row["Carton CBM"]),
+                "wt":      float(row["Carton Weight (lbs)"]),
+                "units":   int(row["Units per Carton"]),
+            })
+    cartons.sort(key=lambda c: c["cbm"], reverse=True)
+    return cartons
+
+
+def _new_container(cnum: int, primary_factory: str) -> dict:
+    return {
+        "cnum":    cnum,
+        "primary": primary_factory,
+        "cbm":     0.0,
+        "wt":      0.0,
+        "slots":   {},  # (factory, sku) → aggregated slot dict
+    }
+
+
+def _add_carton(container: dict, carton: dict) -> None:
+    """Place one unit-carton into a container (mutates)."""
+    key = (carton["factory"], carton["sku"])
+    s = container["slots"].get(key)
+    if s is None:
+        s = {
+            "factory": carton["factory"],
+            "sku":     carton["sku"],
+            "cartons": 0,
+            "units":   0,
+            "cbm":     0.0,
+            "wt":      0.0,
+        }
+        container["slots"][key] = s
+    s["cartons"] += 1
+    s["units"]   += carton["units"]
+    s["cbm"]     += carton["cbm"]
+    s["wt"]      += carton["wt"]
+    container["cbm"] += carton["cbm"]
+    container["wt"]  += carton["wt"]
+
+
+def _best_fit_target(
+    carton: dict,
+    containers: list[dict],
     max_cbm: float,
     max_weight: float,
-    container_num: int,
-    current_cbm: float,
-    current_weight: float,
-) -> tuple[list[dict], int, float, float]:
+    consolidate_below: float,
+) -> dict | None:
     """
-    First-Fit pack of one factory's cartons starting from a given container
-    state (number + already-used CBM/weight). When a carton overflows, the
-    current container is sealed and a new one is opened.
+    Find the best existing container for this carton.
 
-    Returns: (manifest_rows, final_container_num, final_cbm, final_weight)
+    Pass 1: containers whose primary factory == carton's factory and have room.
+            Best-fit = container with the least remaining CBM that still fits.
+    Pass 2: cross-factory containers whose utilisation is below
+            `consolidate_below` (i.e. mostly empty) and have room.
+
+    Returns the chosen container or None if no fit.
     """
-    active_slots: dict = {}
-    manifest: list[dict] = []
+    cbm, wt = carton["cbm"], carton["wt"]
+    factory = carton["factory"]
 
-    def _flush() -> None:
-        for slot in active_slots.values():
-            manifest.append(slot.copy())
-        active_slots.clear()
+    same: list[dict] = []
+    cross: list[dict] = []
+    for c in containers:
+        if c["cbm"] + cbm > max_cbm or c["wt"] + wt > max_weight:
+            continue
+        if c["primary"] == factory:
+            same.append(c)
+        else:
+            util = c["cbm"] / max_cbm if max_cbm > 0 else 0.0
+            if util < consolidate_below:
+                cross.append(c)
 
-    for _, row in factory_rows.iterrows():
-        sku              = str(row["SKU"])
-        factory          = str(row["Factory"])
-        total_cartons    = int(row["Carton Count"])
-        cbm_per_carton   = float(row["Carton CBM"])
-        wt_per_carton    = float(row["Carton Weight (lbs)"])
-        units_per_carton = int(row["Units per Carton"])
+    if same:
+        return min(same, key=lambda c: max_cbm - c["cbm"])
+    if cross:
+        return min(cross, key=lambda c: max_cbm - c["cbm"])
+    return None
 
-        for _ in range(total_cartons):
-            if (current_cbm + cbm_per_carton > max_cbm or
-                current_weight + wt_per_carton > max_weight):
-                _flush()
-                container_num  += 1
-                current_cbm    = 0.0
-                current_weight = 0.0
 
-            key = (container_num, factory, sku)
-            if key not in active_slots:
-                active_slots[key] = {
-                    "Container Number":          container_num,
-                    "Factory":                   factory,
-                    "SKU":                       sku,
-                    "Carton Qty Loaded":         0,
-                    "Units Loaded":              0,
-                    "CBM Contribution":          0.0,
-                    "Weight Contribution (lbs)": 0.0,
-                }
+def _merge_undersized(
+    containers: list[dict],
+    max_cbm: float,
+    max_weight: float,
+    merge_under: float,
+) -> list[dict]:
+    """
+    Post-process: redistribute cartons from containers under `merge_under`
+    utilisation into other containers at the same port. Iterates: smallest
+    first, attempts full evacuation; if all cartons can be relocated
+    (best-fit), the tiny container is deleted. Stops when no further merges
+    are possible.
+    """
+    if merge_under <= 0 or len(containers) < 2:
+        return containers
 
-            slot = active_slots[key]
-            slot["Carton Qty Loaded"]         += 1
-            slot["Units Loaded"]              += units_per_carton
-            slot["CBM Contribution"]          += cbm_per_carton
-            slot["Weight Contribution (lbs)"] += wt_per_carton
+    while True:
+        candidates = [c for c in containers if c["cbm"] / max_cbm < merge_under]
+        if not candidates:
+            break
+        candidates.sort(key=lambda c: c["cbm"])  # smallest first
 
-            current_cbm    += cbm_per_carton
-            current_weight += wt_per_carton
+        merged_one = False
+        for tiny in candidates:
+            others = [c for c in containers if c is not tiny]
 
-    _flush()
-    return manifest, container_num, current_cbm, current_weight
+            # Expand tiny's slots into unit cartons (FFD)
+            tiny_cartons: list[dict] = []
+            for s in tiny["slots"].values():
+                qty = s["cartons"]
+                if qty == 0:
+                    continue
+                cbm_each = s["cbm"] / qty
+                wt_each  = s["wt"]  / qty
+                units_each = s["units"] // qty if qty else 0
+                for _ in range(qty):
+                    tiny_cartons.append({
+                        "factory": s["factory"], "sku": s["sku"],
+                        "cbm": cbm_each, "wt": wt_each, "units": units_each,
+                    })
+            tiny_cartons.sort(key=lambda c: c["cbm"], reverse=True)
+
+            # Simulate redistribution to verify ALL cartons can be relocated
+            sim = [{"cbm": c["cbm"], "wt": c["wt"], "idx": i}
+                   for i, c in enumerate(others)]
+            plan: list[tuple[int, dict]] = []
+            ok = True
+            for carton in tiny_cartons:
+                cands = [s for s in sim
+                         if s["cbm"] + carton["cbm"] <= max_cbm
+                         and s["wt"] + carton["wt"] <= max_weight]
+                if not cands:
+                    ok = False
+                    break
+                target = min(cands, key=lambda s: max_cbm - s["cbm"])
+                target["cbm"] += carton["cbm"]
+                target["wt"]  += carton["wt"]
+                plan.append((target["idx"], carton))
+
+            if ok and plan:
+                # Commit
+                for idx, carton in plan:
+                    _add_carton(others[idx], carton)
+                containers.remove(tiny)
+                merged_one = True
+                break  # restart outer loop to re-evaluate
+
+        if not merged_one:
+            break
+
+    return containers
+
+
+def _emit_manifest_rows(
+    containers: list[dict],
+    port: str,
+) -> list[dict]:
+    """Convert container dicts into flat manifest rows."""
+    rows: list[dict] = []
+    for c in sorted(containers, key=lambda c: c["cnum"]):
+        for s in c["slots"].values():
+            rows.append({
+                "Container Number":          c["cnum"],
+                "Shipping Port":             port,
+                "Factory":                   s["factory"],
+                "SKU":                       s["sku"],
+                "Carton Qty Loaded":         s["cartons"],
+                "Units Loaded":              s["units"],
+                "CBM Contribution":          s["cbm"],
+                "Weight Contribution (lbs)": s["wt"],
+            })
+    return rows
 
 
 def run_grouped_bin_packing(
@@ -641,34 +790,35 @@ def run_grouped_bin_packing(
     max_cbm: float,
     max_weight: float,
     consolidate_below: float = 0.40,
+    merge_under: float = 0.30,
 ) -> pd.DataFrame:
     """
-    Hybrid (Factory + Shipping Port) bin-packing.
+    Hybrid Factory + Port bin-packing with FFD + Best-Fit + Merge-pass.
 
-    Outer grouping is by Shipping Port (sequential global container numbering).
-    Within a port, factories are packed one at a time, ordered by total CBM
-    descending (largest factory first → better fill).
+    For each Shipping Port:
+      1. Factories sorted by total CBM descending (largest first)
+      2. Within a factory, cartons are sorted by CBM descending (FFD)
+      3. Each carton is placed via best-fit into existing open containers:
+         - first into containers whose primary factory matches
+         - then into cross-factory containers below `consolidate_below`
+         - else a new container is opened (this factory becomes its primary)
+      4. After all factories at the port are packed, undersized containers
+         (below `merge_under` utilisation) are evacuated if possible.
 
-    Between factories at the same port, the *previous* factory's last
-    container is either:
-      • SHARED with the next factory if its utilization < consolidate_below
-      • SEALED (next factory opens a fresh container) otherwise
-
-    consolidate_below = 0.0 → strict per-factory containers (never share)
-    consolidate_below = 1.0 → maximum consolidation (legacy per-port behaviour)
+    Container numbers are then renumbered globally to stay contiguous.
     """
     if "Shipping Port" not in merged.columns or merged["Shipping Port"].isna().all():
         merged = merged.assign(**{"Shipping Port": "Unknown"})
 
-    all_rows: list[dict] = []
-    next_container = 1
+    port_results: list[tuple[str, list[dict]]] = []  # (port, [containers])
+    next_cnum = 1
 
     for port in sorted(merged["Shipping Port"].dropna().unique()):
         port_rows = merged[merged["Shipping Port"] == port].copy()
         if port_rows.empty:
             continue
 
-        # Order factories by total CBM desc → biggest first reduces fragmentation
+        # Order factories by total CBM descending
         port_rows["_carton_vol"] = port_rows["Carton Count"] * port_rows["Carton CBM"]
         factory_order = (
             port_rows.groupby("Factory")["_carton_vol"].sum()
@@ -676,35 +826,37 @@ def run_grouped_bin_packing(
         )
         port_rows = port_rows.drop(columns="_carton_vol")
 
-        cnum    = next_container
-        cur_cbm = 0.0
-        cur_wt  = 0.0
-        first_factory_in_port = True
+        containers: list[dict] = []
 
         for factory in factory_order:
             f_rows = port_rows[port_rows["Factory"] == factory]
             if f_rows.empty:
                 continue
+            cartons = _expand_to_unit_cartons(f_rows)
 
-            if not first_factory_in_port:
-                # Decide: share previous container with this factory, or seal it
-                util = cur_cbm / max_cbm if max_cbm > 0 else 0.0
-                if util >= consolidate_below:
-                    # Previous container too full to bother sharing → seal
-                    cnum   += 1
-                    cur_cbm = 0.0
-                    cur_wt  = 0.0
-                # else: keep state — next factory continues filling leftovers
+            for carton in cartons:
+                target = _best_fit_target(
+                    carton, containers, max_cbm, max_weight, consolidate_below,
+                )
+                if target is None:
+                    target = _new_container(next_cnum, factory)
+                    next_cnum += 1
+                    containers.append(target)
+                _add_carton(target, carton)
 
-            rows, cnum, cur_cbm, cur_wt = _pack_factory_cartons(
-                f_rows, max_cbm, max_weight, cnum, cur_cbm, cur_wt,
-            )
-            for r in rows:
-                r["Shipping Port"] = port
-            all_rows.extend(rows)
-            first_factory_in_port = False
+        # Post-process: merge undersized containers
+        containers = _merge_undersized(containers, max_cbm, max_weight, merge_under)
 
-        next_container = cnum + 1
+        port_results.append((port, containers))
+
+    # Renumber globally so numbering stays contiguous after merges
+    all_rows: list[dict] = []
+    next_global = 1
+    for port, containers in port_results:
+        for c in sorted(containers, key=lambda c: c["cnum"]):
+            c["cnum"] = next_global
+            next_global += 1
+        all_rows.extend(_emit_manifest_rows(containers, port))
 
     if not all_rows:
         return pd.DataFrame()
@@ -989,6 +1141,7 @@ with st.spinner("Running hybrid Factory + Port bin-packing…"):
         max_cbm=max_cbm,
         max_weight=MAX_WEIGHT_LBS,
         consolidate_below=consolidate_below,
+        merge_under=merge_under,
     )
 
 if manifest_df.empty:
