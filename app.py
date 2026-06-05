@@ -58,6 +58,186 @@ st.set_page_config(
 )
 
 # ---------------------------------------------------------------------------
+# Custom theme — modern logistics look (ocean gradient + glass cards)
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    /* ---------- App background: ocean gradient ---------- */
+    .stApp {
+        background:
+            radial-gradient(1200px 600px at 10% -10%, rgba(14,165,233,0.18), transparent 60%),
+            radial-gradient(900px 500px at 90% 0%, rgba(6,182,212,0.18), transparent 55%),
+            linear-gradient(180deg, #f1f5f9 0%, #e0f2fe 45%, #f8fafc 100%) fixed;
+    }
+
+    /* Top header bar */
+    header[data-testid="stHeader"] {
+        background: transparent;
+        backdrop-filter: blur(8px);
+    }
+
+    /* ---------- Main block container — center column ---------- */
+    section.main > div.block-container {
+        padding-top: 2rem;
+        padding-bottom: 4rem;
+        max-width: 1400px;
+    }
+
+    /* ---------- Page title ---------- */
+    h1 {
+        font-weight: 800 !important;
+        letter-spacing: -0.02em;
+        background: linear-gradient(120deg, #0c4a6e 0%, #0ea5e9 50%, #06b6d4 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        background-clip: text;
+        padding-bottom: 0.25rem;
+    }
+    h2, h3 {
+        font-weight: 700 !important;
+        color: #0f172a;
+        letter-spacing: -0.01em;
+    }
+
+    /* ---------- Sidebar — frosted glass ---------- */
+    section[data-testid="stSidebar"] {
+        background: linear-gradient(180deg, rgba(255,255,255,0.85) 0%, rgba(241,245,249,0.85) 100%);
+        backdrop-filter: blur(14px);
+        border-right: 1px solid rgba(15,23,42,0.06);
+    }
+    section[data-testid="stSidebar"] h2 {
+        color: #0c4a6e;
+        font-size: 1.05rem !important;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+    }
+    section[data-testid="stSidebar"] h3 {
+        color: #334155;
+        font-size: 0.85rem !important;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        margin-top: 1rem;
+    }
+
+    /* ---------- Metric KPI cards ---------- */
+    div[data-testid="stMetric"] {
+        background: #ffffff;
+        border: 1px solid rgba(14,165,233,0.15);
+        border-radius: 16px;
+        padding: 1rem 1.1rem;
+        box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 6px 20px -8px rgba(14,165,233,0.18);
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    div[data-testid="stMetric"]:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 1px 2px rgba(15,23,42,0.05), 0 12px 28px -8px rgba(14,165,233,0.30);
+    }
+    div[data-testid="stMetric"] label {
+        color: #64748b !important;
+        font-size: 0.78rem !important;
+        font-weight: 600 !important;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+    }
+    div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
+        color: #0c4a6e;
+        font-weight: 700;
+        font-size: 1.6rem !important;
+    }
+
+    /* ---------- Buttons (download / generic) ---------- */
+    .stDownloadButton button, .stButton > button {
+        background: linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%);
+        color: white !important;
+        border: none;
+        border-radius: 12px;
+        font-weight: 600;
+        padding: 0.6rem 1.2rem;
+        box-shadow: 0 4px 14px -2px rgba(14,165,233,0.45);
+        transition: all 0.18s ease;
+    }
+    .stDownloadButton button:hover, .stButton > button:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 8px 22px -2px rgba(14,165,233,0.55);
+        filter: brightness(1.05);
+    }
+
+    /* ---------- File uploader ---------- */
+    div[data-testid="stFileUploader"] section {
+        background: rgba(255,255,255,0.7);
+        border: 2px dashed rgba(14,165,233,0.35) !important;
+        border-radius: 14px;
+        transition: border-color 0.2s ease, background 0.2s ease;
+    }
+    div[data-testid="stFileUploader"] section:hover {
+        background: rgba(255,255,255,0.95);
+        border-color: rgba(14,165,233,0.7) !important;
+    }
+
+    /* ---------- DataFrames ---------- */
+    div[data-testid="stDataFrame"] {
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: 0 1px 3px rgba(15,23,42,0.05), 0 4px 16px -6px rgba(15,23,42,0.10);
+    }
+
+    /* ---------- Expanders ---------- */
+    div[data-testid="stExpander"] {
+        background: rgba(255,255,255,0.85);
+        border: 1px solid rgba(14,165,233,0.15);
+        border-radius: 12px;
+        backdrop-filter: blur(6px);
+        margin-bottom: 0.5rem;
+    }
+    div[data-testid="stExpander"] summary {
+        font-weight: 600;
+        color: #0c4a6e;
+    }
+    div[data-testid="stExpander"] summary:hover {
+        color: #0ea5e9;
+    }
+
+    /* ---------- Alerts (info/success/warning/error) ---------- */
+    div[data-testid="stAlert"] {
+        border-radius: 12px;
+        border: none;
+        box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 4px 12px -4px rgba(15,23,42,0.08);
+    }
+
+    /* ---------- Progress bars ---------- */
+    div[data-testid="stProgress"] > div > div > div {
+        background: linear-gradient(90deg, #06b6d4 0%, #0ea5e9 50%, #0284c7 100%);
+        border-radius: 999px;
+    }
+    div[data-testid="stProgress"] > div > div {
+        background: rgba(14,165,233,0.10);
+        border-radius: 999px;
+    }
+
+    /* ---------- Caption under title ---------- */
+    div[data-testid="stCaptionContainer"], .stCaption, p[data-testid="stMarkdownContainer"] em {
+        color: #475569;
+    }
+
+    /* ---------- Dividers ---------- */
+    hr {
+        border: none;
+        height: 1px;
+        background: linear-gradient(90deg, transparent, rgba(14,165,233,0.25), transparent);
+        margin: 1.5rem 0;
+    }
+
+    /* ---------- Radio / selectbox / inputs ---------- */
+    div[data-baseweb="select"] > div, .stTextInput input, .stNumberInput input {
+        border-radius: 10px !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 MAX_WEIGHT_LBS: float = 44_000.0
@@ -123,8 +303,35 @@ FACTORY_NAMES = sorted(FACTORY_PORT_MAP.keys())
 # ---------------------------------------------------------------------------
 # Title
 # ---------------------------------------------------------------------------
-st.title("🚢 Container Load Planner")
-st.caption("Amazon Direct Import (DI) — 40′HC Container Compliance Tool")
+st.markdown(
+    """
+    <div style="
+        background: linear-gradient(135deg, rgba(255,255,255,0.85) 0%, rgba(224,242,254,0.85) 100%);
+        border: 1px solid rgba(14,165,233,0.18);
+        border-radius: 20px;
+        padding: 1.6rem 2rem;
+        margin-bottom: 1.5rem;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 4px 24px -8px rgba(14,165,233,0.25);
+    ">
+        <div style="display:flex; align-items:center; gap:1rem;">
+            <div style="font-size:2.6rem; line-height:1;">🚢</div>
+            <div>
+                <div style="
+                    font-size:2rem; font-weight:800; letter-spacing:-0.02em;
+                    background: linear-gradient(120deg,#0c4a6e 0%,#0ea5e9 55%,#06b6d4 100%);
+                    -webkit-background-clip:text; -webkit-text-fill-color:transparent;
+                    background-clip:text; line-height:1.1;
+                ">Container Load Planner</div>
+                <div style="color:#475569; font-size:0.95rem; margin-top:0.15rem;">
+                    Amazon Direct Import (DI) &nbsp;·&nbsp; 40′HC Compliance &nbsp;·&nbsp; Factory + Port Optimization
+                </div>
+            </div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 # =============================================================================
 # SIDEBAR — Configuration
